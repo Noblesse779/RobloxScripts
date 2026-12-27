@@ -1,8 +1,12 @@
 -- ============================================================
---  capture_audit.lua  —  ตัวดักจับสคริปต์ (ทดสอบของตัวเองเท่านั้น)
+--  capture_audit.lua  —  ตัวดักจับสคริปต์ "ระดับสูงสุด" (ทดสอบของตัวเองเท่านั้น)
 -- ============================================================
 --  ใช้ตรวจว่า "ถ้ามีคนดักเก่งสุด ๆ เขาจะได้โค้ดจริงของเราไปไหม"
 --  *** ง่าย: 1 การเทส = 1 ไฟล์ *** อยู่ในโฟลเดอร์  CAP_audit  ที่เดียว
+--
+--  ดัก 7 ชั้น: loadstring, HttpGet, request, สแกน RAM (สตริง),
+--             constants ในฟังก์ชัน, decompile สคริปต์ที่โหลด,
+--             และ "แกะฟังก์ชันตัวจริงแบบลงลึก" (constants+upvalues+protos)
 --
 --  ตั้งชื่อไฟล์ผล(ไม่ใส่ก็ได้ จะใช้เวลาแทน):
 --      getgenv().CAP_NAME = "ชื่อสคริปต์"   -- ใส่บรรทัดนี้ก่อนโหลดตัวดัก
@@ -13,14 +17,12 @@
 
 local CAP, seen = {}, {}
 
--- ชื่อไฟล์ผล + เตรียมโฟลเดอร์เดียว
 local RUN = (getgenv and getgenv().CAP_NAME)
 if type(RUN) ~= "string" or #RUN == 0 then RUN = "run_" .. os.date("%H%M%S") end
 RUN = RUN:gsub("[^%w_%-]", "_")
 pcall(function() if makefolder and (not isfolder or not isfolder("CAP_audit")) then makefolder("CAP_audit") end end)
 local FILE = "CAP_audit/" .. RUN .. ".txt"
 
--- ลบไฟล์เก่า ๆ ที่รก (เฉพาะที่ตัวดักรุ่นก่อนสร้างไว้)
 pcall(function()
     if delfile then
         for _, n in ipairs({ "CAP_loadstring.txt", "CAP_httpget.txt", "CAPTURED_fromnet.txt", "CAPTURED_realcode.lua" }) do pcall(delfile, n) end
@@ -41,7 +43,6 @@ local function notify(t, x)
     print("[CAP] " .. t .. " :: " .. x)
 end
 
--- เขียนทุกอย่างลงไฟล์เดียว (เรียกใหม่ทุกครั้งที่ดักได้เพิ่ม)
 local function flush(final)
     local leak, big, bigtag = false, 0, "-"
     for _, c in ipairs(CAP) do if c.readable then leak = true; if c.size > big then big, bigtag = c.size, c.tag end end end
@@ -76,12 +77,44 @@ local function record(tag, data)
     flush(false)
 end
 
--- (1) loadstring
+-- แกะฟังก์ชันแบบลงลึก: ดึง constants + upvalues + protos (ฟังก์ชันซ้อน) recursive
+local getc = getconstants or (debug and debug.getconstants)
+local getu = getupvalues or (debug and debug.getupvalues)
+local getp = getprotos or (debug and debug.getprotos)
+local function deepExtract(fn, depth, acc, visited)
+    if type(fn) ~= "function" or depth > 8 or visited[fn] then return end
+    visited[fn] = true
+    pcall(function() if getc then for _, c in ipairs(getc(fn)) do if type(c) == "string" and #c >= 3 then acc[#acc + 1] = c elseif type(c) == "function" then deepExtract(c, depth + 1, acc, visited) end end end end)
+    pcall(function() if getu then for _, u in ipairs(getu(fn)) do if type(u) == "string" and #u >= 3 then acc[#acc + 1] = u elseif type(u) == "function" then deepExtract(u, depth + 1, acc, visited) end end end end)
+    pcall(function() if getp then for _, p in ipairs(getp(fn)) do deepExtract(p, depth + 1, acc, visited) end end end)
+end
+local function tryDeep(tag, fn)
+    task.defer(function()
+        local acc = {}
+        pcall(deepExtract, fn, 0, acc, {})
+        if #acc > 0 then
+            table.sort(acc, function(a, b) return #a > #b end)
+            record("deep_" .. tag, table.concat(acc, "\n"))
+        end
+        -- ลองดัมป์ bytecode (ไบนารี อ่านไม่ออก แต่พิสูจน์ว่าดึงได้)
+        pcall(function()
+            local dump = (string and string.dump) or dumpstring or getfunctionbytecode
+            if dump then
+                local bc = dump(fn)
+                if type(bc) == "string" and #bc > 100 and writefile then pcall(writefile, "CAP_audit/" .. RUN .. "_bytecode.bin", bc) end
+            end
+        end)
+    end)
+end
+
+-- (1) loadstring + แกะฟังก์ชันตัวจริงที่คืนมา
 do
     local old = loadstring
     local new = function(src, ...)
         if type(src) == "string" and #src > 40 then record("loadstring", src) end
-        return old(src, ...)
+        local f = old(src, ...)
+        if type(f) == "function" then tryDeep("loadstring", f) end
+        return f
     end
     pcall(function() if hookfunction then hookfunction(loadstring, new) end end)
     if getgenv then getgenv().loadstring = new else loadstring = new end
@@ -117,53 +150,75 @@ do
     end)
 end
 
--- (4)(5)(6) สแกน RAM + constants + decompile หลังรอให้โหลดเสร็จ
-task.spawn(function()
-    task.wait(10)
-    if getgc then
-        pcall(function()
-            for _, v in ipairs(getgc(true)) do
-                local tv = type(v)
-                if tv == "string" and #v > 500 and looksReadable(v) then
-                    record("ramstring", v)
-                elseif tv == "function" then
-                    pcall(function()
-                        local getc = getconstants or (debug and debug.getconstants)
-                        if getc then
-                            for _, c in ipairs(getc(v)) do
-                                if type(c) == "string" and #c > 500 and looksReadable(c) then record("ramconst", c) end
-                            end
-                        end
-                    end)
-                end
-            end
-        end)
-    end
-    if decompile then
-        local targets = {}
-        local function collect(root)
-            pcall(function()
-                for _, s in ipairs(root:GetDescendants()) do
-                    if s:IsA("LocalScript") or s:IsA("ModuleScript") then targets[#targets + 1] = s end
-                end
-            end)
+-- (3b) require — ดักโมดูลที่ถูกเรียก แล้ว decompile
+pcall(function()
+    local oldreq = require
+    local newreq = function(m, ...)
+        if decompile and typeof and typeof(m) == "Instance" and m:IsA("ModuleScript") then
+            task.defer(function() pcall(function() local ok, src = pcall(decompile, m); if ok and type(src) == "string" and #src > 300 then record("require_" .. m.Name, src) end end) end)
         end
-        pcall(function() collect(game:GetService("CoreGui")) end)
-        pcall(function() collect(game:GetService("Players").LocalPlayer.PlayerGui) end)
-        for i, s in ipairs(targets) do
-            if i > 30 then break end
-            pcall(function()
-                local ok, src = pcall(decompile, s)
-                if ok and type(src) == "string" and #src > 300 then record("decompile_" .. s.Name, src) end
-            end)
-        end
+        return oldreq(m, ...)
     end
-    task.wait(1)
-    flush(true)
-    local leak, big = false, 0
-    for _, c in ipairs(CAP) do if c.readable then leak = true; if c.size > big then big = c.size end end end
-    notify(leak and "สรุป: โดนดักได้ ⚠️" or "สรุป: กันได้ 🔒",
-        "เปิดไฟล์ CAP_audit/" .. RUN .. ".txt")
+    pcall(function() if hookfunction then hookfunction(require, newreq) end end)
+    if getgenv then getgenv().require = newreq end
 end)
 
-notify("ตัวดักพร้อม ✓", "โหลดสคริปต์ที่จะทดสอบ → รอ ~12 วิ → เปิด CAP_audit/" .. RUN .. ".txt")
+-- (4-8) หนึ่ง "รอบสแกน": RAM(getgc) + registry(getreg) + แกะฟังก์ชันลงลึก + decompile
+local function scanSurface(iter)
+    local funcs, nf = {}, 0
+    pcall(function()
+        for _, v in ipairs(iter) do
+            local tv = type(v)
+            if tv == "string" and #v > 500 and looksReadable(v) then
+                record("ramstring", v)
+            elseif tv == "function" then
+                pcall(function() if getc then for _, c in ipairs(getc(v)) do if type(c) == "string" and #c > 500 and looksReadable(c) then record("ramconst", c) end end end end)
+                nf = nf + 1; if nf <= 3000 then funcs[#funcs + 1] = v end
+            end
+        end
+    end)
+    local acc, visited = {}, {}
+    for i, fn in ipairs(funcs) do if i > 3000 then break end pcall(deepExtract, fn, 7, acc, visited) end
+    if #acc > 0 then
+        local joined = table.concat(acc, "\n")
+        if #joined > 800 then record("deep_scan", joined) end
+    end
+end
+
+local function decompileLoaded()
+    if not decompile then return end
+    local targets = {}
+    local function collect(root)
+        pcall(function() for _, s in ipairs(root:GetDescendants()) do if s:IsA("LocalScript") or s:IsA("ModuleScript") then targets[#targets + 1] = s end end end)
+    end
+    pcall(function() collect(game:GetService("CoreGui")) end)
+    pcall(function() collect(game:GetService("Players").LocalPlayer.PlayerGui) end)
+    for i, s in ipairs(targets) do
+        if i > 30 then break end
+        pcall(function()
+            local ok, src = pcall(decompile, s)
+            if ok and type(src) == "string" and #src > 300 then record("decompile_" .. s.Name, src) end
+        end)
+    end
+end
+
+local function scanPass()
+    if getgc then pcall(function() scanSurface(getgc(true)) end) end
+    if getreg then pcall(function() scanSurface(getreg()) end) end -- (8) สแกน registry
+    decompileLoaded()
+end
+
+-- สแกนซ้ำ 3 รอบ (10/20/30 วิ) จับโค้ดที่โหลดช้า
+task.spawn(function()
+    for pass = 1, 3 do
+        task.wait(10)
+        pcall(scanPass)
+        flush(false)
+    end
+    flush(true)
+    local leak = false
+    for _, c in ipairs(CAP) do if c.readable then leak = true end end
+    notify(leak and "สรุป: โดนดักได้ ⚠️" or "สรุป: กันได้ 🔒", "เปิดไฟล์ CAP_audit/" .. RUN .. ".txt (เสร็จแล้ว)")
+end)
+
+notify("ตัวดักระดับเพดานพร้อม ✓", "โหลดสคริปต์ที่จะทดสอบ → รอ ~35 วิ (สแกน 3 รอบ) → เปิด CAP_audit/" .. RUN .. ".txt")

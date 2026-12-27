@@ -1,33 +1,31 @@
 -- ============================================================
---  capture_audit.lua  —  ตัวดักจับสคริปต์ "ระดับสูงสุด" (ทดสอบของตัวเองเท่านั้น)
+--  capture_audit.lua  —  ตัวดักจับสคริปต์ (ทดสอบของตัวเองเท่านั้น)
 -- ============================================================
 --  ใช้ตรวจว่า "ถ้ามีคนดักเก่งสุด ๆ เขาจะได้โค้ดจริงของเราไปไหม"
---  ดัก 6 ช่องทาง: loadstring, HttpGet, request, สแกน RAM (สตริง),
---                 สแกน constants ในฟังก์ชัน, และ decompile สคริปต์ที่โหลดอยู่
+--  *** ง่าย: 1 การเทส = 1 ไฟล์ *** อยู่ในโฟลเดอร์  CAP_audit  ที่เดียว
 --
---  *** เทสหลายตัวได้ *** แต่ละรอบเก็บแยกโฟลเดอร์ ไม่ทับกัน
---  ตั้งชื่อรอบ (ไม่ใส่ก็ได้ จะใช้เวลาแทน):
+--  ตั้งชื่อไฟล์ผล(ไม่ใส่ก็ได้ จะใช้เวลาแทน):
 --      getgenv().CAP_NAME = "ชื่อสคริปต์"   -- ใส่บรรทัดนี้ก่อนโหลดตัวดัก
 --  วิธีใช้: รันตัวดัก "ก่อน" → โหลดสคริปต์ที่จะทดสอบ → รอ ~12 วิ
---  ผลอยู่ในโฟลเดอร์ CAP_audit/<ชื่อรอบ>/  (มีไฟล์ _SUMMARY.txt สรุปให้)
+--  ผล: เปิดไฟล์  CAP_audit/<ชื่อ>.txt  (บรรทัดบนสุดบอกเลยว่าโดนดักไหม)
 --  ** ทดสอบกับสคริปต์ของตัวเองบนเครื่องตัวเองเท่านั้น **
 -- ============================================================
 
 local CAP, seen = {}, {}
 
--- ตั้งชื่อรอบ + เตรียมโฟลเดอร์
+-- ชื่อไฟล์ผล + เตรียมโฟลเดอร์เดียว
 local RUN = (getgenv and getgenv().CAP_NAME)
 if type(RUN) ~= "string" or #RUN == 0 then RUN = "run_" .. os.date("%H%M%S") end
 RUN = RUN:gsub("[^%w_%-]", "_")
-local useFolder = false
+pcall(function() if makefolder and (not isfolder or not isfolder("CAP_audit")) then makefolder("CAP_audit") end end)
+local FILE = "CAP_audit/" .. RUN .. ".txt"
+
+-- ลบไฟล์เก่า ๆ ที่รก (เฉพาะที่ตัวดักรุ่นก่อนสร้างไว้)
 pcall(function()
-    if makefolder then
-        if not isfolder or not isfolder("CAP_audit") then makefolder("CAP_audit") end
-        makefolder("CAP_audit/" .. RUN)
-        useFolder = true
+    if delfile then
+        for _, n in ipairs({ "CAP_loadstring.txt", "CAP_httpget.txt", "CAPTURED_fromnet.txt", "CAPTURED_realcode.lua" }) do pcall(delfile, n) end
     end
 end)
-local function pathOf(name) return useFolder and ("CAP_audit/" .. RUN .. "/" .. name) or (RUN .. "_" .. name) end
 
 local function looksReadable(s)
     if type(s) ~= "string" then return false end
@@ -38,15 +36,33 @@ local function looksReadable(s)
     return hits >= 3
 end
 
-local function save(name, data)
-    data = tostring(data)
-    if writefile then pcall(writefile, pathOf(name), data) end
-    return #data, looksReadable(data)
-end
-
 local function notify(t, x)
     pcall(function() game:GetService("StarterGui"):SetCore("SendNotification", { Title = t, Text = x, Duration = 12 }) end)
     print("[CAP] " .. t .. " :: " .. x)
+end
+
+-- เขียนทุกอย่างลงไฟล์เดียว (เรียกใหม่ทุกครั้งที่ดักได้เพิ่ม)
+local function flush(final)
+    local leak, big, bigtag = false, 0, "-"
+    for _, c in ipairs(CAP) do if c.readable then leak = true; if c.size > big then big, bigtag = c.size, c.tag end end end
+    local L = {}
+    L[#L + 1] = "================ ผลตรวจการดักจับ ================"
+    L[#L + 1] = "ชื่อรอบ : " .. RUN
+    L[#L + 1] = "เวลา    : " .. os.date("%Y-%m-%d %H:%M:%S")
+    L[#L + 1] = "ดักได้  : " .. #CAP .. " ชิ้น"
+    if final then
+        L[#L + 1] = "ผลสรุป  : " .. (leak and ("⚠️ โดนดักได้ — โค้ดอ่านออกใหญ่สุด " .. big .. " ตัวอักษร (จาก " .. bigtag .. ")") or "🔒 กันได้ — ทุกชิ้นอ่านไม่ออก")
+        if leak and big < 50000 then L[#L + 1] = "หมายเหตุ: ชิ้นที่หลุดเล็ก (<50k) มักเป็นแค่ loader ไม่ใช่โค้ดหลัก" end
+    else
+        L[#L + 1] = "ผลสรุป  : (กำลังทดสอบ... รอ ~12 วิ)"
+    end
+    L[#L + 1] = "=================================================="
+    for _, c in ipairs(CAP) do
+        L[#L + 1] = ""
+        L[#L + 1] = "----- [" .. c.tag .. "] " .. c.size .. " ตัวอักษร · " .. (c.readable and "อ่านออก ⚠️" or "อ่านไม่ออก 🔒") .. " -----"
+        L[#L + 1] = c.data
+    end
+    if writefile then pcall(writefile, FILE, table.concat(L, "\n")) end
 end
 
 local function record(tag, data)
@@ -54,13 +70,13 @@ local function record(tag, data)
     local h = #data .. ":" .. data:sub(1, 48)
     if seen[h] then return end
     seen[h] = true
-    local file = "CAP_" .. tag .. "_" .. (#CAP + 1) .. ".txt"
-    local n, readable = save(file, data)
-    CAP[#CAP + 1] = { readable = readable, size = n, tag = tag, file = file }
-    notify((readable and "⚠️ อ่านออก! " or "🔒 อ่านไม่ออก ") .. tag, n .. " ตัวอักษร → " .. file)
+    local readable = looksReadable(data)
+    CAP[#CAP + 1] = { tag = tag, size = #data, readable = readable, data = data }
+    notify((readable and "⚠️ อ่านออก! " or "🔒 อ่านไม่ออก ") .. tag, #data .. " ตัวอักษร")
+    flush(false)
 end
 
--- (1) loadstring — threshold 40
+-- (1) loadstring
 do
     local old = loadstring
     local new = function(src, ...)
@@ -78,10 +94,7 @@ pcall(function()
     old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
         local m = getnamecallmethod()
         local res = old(self, ...)
-        if m == "HttpGet" or m == "HttpGetAsync" then
-            print("[CAP] HttpGet: " .. tostring((...)))
-            if type(res) == "string" then record("httpget", res) end
-        end
+        if (m == "HttpGet" or m == "HttpGetAsync") and type(res) == "string" then record("httpget", res) end
         return res
     end))
 end)
@@ -104,34 +117,30 @@ do
     end)
 end
 
--- (4)(5)(6) หลังรอให้สคริปต์เป้าหมายโหลด+ถอดรหัสเสร็จ
+-- (4)(5)(6) สแกน RAM + constants + decompile หลังรอให้โหลดเสร็จ
 task.spawn(function()
     task.wait(10)
-
     if getgc then
-        local found = 0
         pcall(function()
             for _, v in ipairs(getgc(true)) do
                 local tv = type(v)
                 if tv == "string" and #v > 500 and looksReadable(v) then
-                    record("ramstring", v); found = found + 1
+                    record("ramstring", v)
                 elseif tv == "function" then
                     pcall(function()
                         local getc = getconstants or (debug and debug.getconstants)
                         if getc then
                             for _, c in ipairs(getc(v)) do
-                                if type(c) == "string" and #c > 500 and looksReadable(c) then record("ramconst", c); found = found + 1 end
+                                if type(c) == "string" and #c > 500 and looksReadable(c) then record("ramconst", c) end
                             end
                         end
                     end)
                 end
             end
         end)
-        notify("สแกน RAM/constants", found .. " ชิ้นที่อ่านออก")
     end
-
     if decompile then
-        local targets, dc = {}, 0
+        local targets = {}
         local function collect(root)
             pcall(function()
                 for _, s in ipairs(root:GetDescendants()) do
@@ -145,26 +154,16 @@ task.spawn(function()
             if i > 30 then break end
             pcall(function()
                 local ok, src = pcall(decompile, s)
-                if ok and type(src) == "string" and #src > 300 then record("decompile_" .. s.Name, src); dc = dc + 1 end
+                if ok and type(src) == "string" and #src > 300 then record("decompile_" .. s.Name, src) end
             end)
         end
-        if dc > 0 then notify("decompile", dc .. " สคริปต์แปลงกลับได้") end
     end
-
-    -- สรุป + เขียนไฟล์ _SUMMARY.txt
     task.wait(1)
-    local leak, big, bigtag = false, 0, "-"
-    local lines = { "=== CAP AUDIT SUMMARY ===", "รอบ: " .. RUN, "เวลา: " .. os.date("%Y-%m-%d %H:%M:%S"), "จำนวนที่ดักได้: " .. #CAP, "" }
-    for _, c in ipairs(CAP) do
-        if c.readable then leak = true; if c.size > big then big = c.size; bigtag = c.tag end end
-        lines[#lines + 1] = (c.readable and "[อ่านออก] " or "[อ่านไม่ออก] ") .. c.tag .. " · " .. c.size .. " ตัวอักษร · " .. c.file
-    end
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = "ผลสรุป: " .. (leak and ("โดนดักได้ (โค้ดอ่านออกใหญ่สุด " .. big .. " ตัวอักษร, จาก " .. bigtag .. ")") or "กันได้ (ทุกชิ้นอ่านไม่ออก)")
-    if writefile then pcall(writefile, pathOf("_SUMMARY.txt"), table.concat(lines, "\n")) end
-
+    flush(true)
+    local leak, big = false, 0
+    for _, c in ipairs(CAP) do if c.readable then leak = true; if c.size > big then big = c.size end end end
     notify(leak and "สรุป: โดนดักได้ ⚠️" or "สรุป: กันได้ 🔒",
-        (leak and ("ใหญ่สุด " .. big .. " ตัวอักษร") or "ทุกชิ้นอ่านไม่ออก") .. " → โฟลเดอร์ " .. RUN)
+        "เปิดไฟล์ CAP_audit/" .. RUN .. ".txt")
 end)
 
-notify("ตัวดักพร้อม ✓ [รอบ: " .. RUN .. "]", "โหลดสคริปต์ที่จะทดสอบ แล้วรอ ~12 วิ")
+notify("ตัวดักพร้อม ✓", "โหลดสคริปต์ที่จะทดสอบ → รอ ~12 วิ → เปิด CAP_audit/" .. RUN .. ".txt")

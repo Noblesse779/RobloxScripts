@@ -4,11 +4,30 @@
 --  ใช้ตรวจว่า "ถ้ามีคนดักเก่งสุด ๆ เขาจะได้โค้ดจริงของเราไปไหม"
 --  ดัก 6 ช่องทาง: loadstring, HttpGet, request, สแกน RAM (สตริง),
 --                 สแกน constants ในฟังก์ชัน, และ decompile สคริปต์ที่โหลดอยู่
---  วิธีใช้: รัน "ก่อน" → โหลดสคริปต์ที่จะทดสอบ → รอ ~12 วิ → ดูไฟล์ CAP_*.txt
+--
+--  *** เทสหลายตัวได้ *** แต่ละรอบเก็บแยกโฟลเดอร์ ไม่ทับกัน
+--  ตั้งชื่อรอบ (ไม่ใส่ก็ได้ จะใช้เวลาแทน):
+--      getgenv().CAP_NAME = "ชื่อสคริปต์"   -- ใส่บรรทัดนี้ก่อนโหลดตัวดัก
+--  วิธีใช้: รันตัวดัก "ก่อน" → โหลดสคริปต์ที่จะทดสอบ → รอ ~12 วิ
+--  ผลอยู่ในโฟลเดอร์ CAP_audit/<ชื่อรอบ>/  (มีไฟล์ _SUMMARY.txt สรุปให้)
 --  ** ทดสอบกับสคริปต์ของตัวเองบนเครื่องตัวเองเท่านั้น **
 -- ============================================================
 
 local CAP, seen = {}, {}
+
+-- ตั้งชื่อรอบ + เตรียมโฟลเดอร์
+local RUN = (getgenv and getgenv().CAP_NAME)
+if type(RUN) ~= "string" or #RUN == 0 then RUN = "run_" .. os.date("%H%M%S") end
+RUN = RUN:gsub("[^%w_%-]", "_")
+local useFolder = false
+pcall(function()
+    if makefolder then
+        if not isfolder or not isfolder("CAP_audit") then makefolder("CAP_audit") end
+        makefolder("CAP_audit/" .. RUN)
+        useFolder = true
+    end
+end)
+local function pathOf(name) return useFolder and ("CAP_audit/" .. RUN .. "/" .. name) or (RUN .. "_" .. name) end
 
 local function looksReadable(s)
     if type(s) ~= "string" then return false end
@@ -21,7 +40,7 @@ end
 
 local function save(name, data)
     data = tostring(data)
-    if writefile then pcall(writefile, name, data) end
+    if writefile then pcall(writefile, pathOf(name), data) end
     return #data, looksReadable(data)
 end
 
@@ -37,11 +56,11 @@ local function record(tag, data)
     seen[h] = true
     local file = "CAP_" .. tag .. "_" .. (#CAP + 1) .. ".txt"
     local n, readable = save(file, data)
-    CAP[#CAP + 1] = { readable = readable, size = n }
+    CAP[#CAP + 1] = { readable = readable, size = n, tag = tag, file = file }
     notify((readable and "⚠️ อ่านออก! " or "🔒 อ่านไม่ออก ") .. tag, n .. " ตัวอักษร → " .. file)
 end
 
--- (1) loadstring — ลด threshold เหลือ 40 (จับทั้ง loader เล็กและโค้ดใหญ่)
+-- (1) loadstring — threshold 40
 do
     local old = loadstring
     local new = function(src, ...)
@@ -52,7 +71,7 @@ do
     if getgenv then getgenv().loadstring = new else loadstring = new end
 end
 
--- (2) HttpGet / HttpGetAsync — แบบแน่นขึ้น (hookmetamethod + newcclosure)
+-- (2) HttpGet / HttpGetAsync
 pcall(function()
     local wrap = newcclosure or function(f) return f end
     local old
@@ -89,7 +108,6 @@ end
 task.spawn(function()
     task.wait(10)
 
-    -- (4) สแกน RAM: หาสตริงโค้ดที่ถอดรหัสแล้ว  +  (5) ดึง constants จากฟังก์ชัน
     if getgc then
         local found = 0
         pcall(function()
@@ -112,7 +130,6 @@ task.spawn(function()
         notify("สแกน RAM/constants", found .. " ชิ้นที่อ่านออก")
     end
 
-    -- (6) decompile สคริปต์ที่โหลดอยู่ (CoreGui + PlayerGui) ถ้า executor รองรับ
     if decompile then
         local targets, dc = {}, 0
         local function collect(root)
@@ -134,12 +151,20 @@ task.spawn(function()
         if dc > 0 then notify("decompile", dc .. " สคริปต์แปลงกลับได้") end
     end
 
-    -- สรุป
+    -- สรุป + เขียนไฟล์ _SUMMARY.txt
     task.wait(1)
-    local leak, big = false, 0
-    for _, c in ipairs(CAP) do if c.readable then leak = true; if c.size > big then big = c.size end end end
+    local leak, big, bigtag = false, 0, "-"
+    local lines = { "=== CAP AUDIT SUMMARY ===", "รอบ: " .. RUN, "เวลา: " .. os.date("%Y-%m-%d %H:%M:%S"), "จำนวนที่ดักได้: " .. #CAP, "" }
+    for _, c in ipairs(CAP) do
+        if c.readable then leak = true; if c.size > big then big = c.size; bigtag = c.tag end end
+        lines[#lines + 1] = (c.readable and "[อ่านออก] " or "[อ่านไม่ออก] ") .. c.tag .. " · " .. c.size .. " ตัวอักษร · " .. c.file
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "ผลสรุป: " .. (leak and ("โดนดักได้ (โค้ดอ่านออกใหญ่สุด " .. big .. " ตัวอักษร, จาก " .. bigtag .. ")") or "กันได้ (ทุกชิ้นอ่านไม่ออก)")
+    if writefile then pcall(writefile, pathOf("_SUMMARY.txt"), table.concat(lines, "\n")) end
+
     notify(leak and "สรุป: โดนดักได้ ⚠️" or "สรุป: กันได้ 🔒",
-        leak and ("โค้ดอ่านออกถูกดัก ใหญ่สุด " .. big .. " ตัวอักษร — ดู CAP_*.txt") or "ทุกชิ้นที่ดักได้อ่านไม่ออก")
+        (leak and ("ใหญ่สุด " .. big .. " ตัวอักษร") or "ทุกชิ้นอ่านไม่ออก") .. " → โฟลเดอร์ " .. RUN)
 end)
 
-notify("ตัวดักระดับสูงสุดพร้อม ✓", "โหลดสคริปต์ที่จะทดสอบ แล้วรอ ~12 วิ")
+notify("ตัวดักพร้อม ✓ [รอบ: " .. RUN .. "]", "โหลดสคริปต์ที่จะทดสอบ แล้วรอ ~12 วิ")

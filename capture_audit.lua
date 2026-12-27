@@ -1,19 +1,19 @@
 -- ============================================================
---  capture_audit.lua  —  ตัวดักจับสคริปต์ขั้นสูง (สำหรับทดสอบของตัวเองเท่านั้น)
+--  capture_audit.lua  —  ตัวดักจับสคริปต์ "ระดับสูงสุด" (ทดสอบของตัวเองเท่านั้น)
 -- ============================================================
---  ใช้ตรวจว่า "ถ้ามีคนดักเก่ง ๆ พยายามดักสคริปต์ของเรา เขาจะได้โค้ดจริงไปไหม"
---  วิธีใช้: รันไฟล์นี้ "ก่อน" แล้วค่อยโหลดสคริปต์ที่จะทดสอบ ในเซสชันเดียวกัน
---          จากนั้นรอ ~12 วินาที มันจะเซฟไฟล์ CAP_*.txt และสรุปให้ว่าโดนดักไหม
+--  ใช้ตรวจว่า "ถ้ามีคนดักเก่งสุด ๆ เขาจะได้โค้ดจริงของเราไปไหม"
+--  ดัก 6 ช่องทาง: loadstring, HttpGet, request, สแกน RAM (สตริง),
+--                 สแกน constants ในฟังก์ชัน, และ decompile สคริปต์ที่โหลดอยู่
+--  วิธีใช้: รัน "ก่อน" → โหลดสคริปต์ที่จะทดสอบ → รอ ~12 วิ → ดูไฟล์ CAP_*.txt
 --  ** ทดสอบกับสคริปต์ของตัวเองบนเครื่องตัวเองเท่านั้น **
 -- ============================================================
 
-local CAP = {}
+local CAP, seen = {}, {}
 
--- เดาว่าสตริงนี้เป็น "โค้ดที่อ่านออก" ไหม
 local function looksReadable(s)
     if type(s) ~= "string" then return false end
     local hits = 0
-    for _, kw in ipairs({ "function", "local ", "end", "then", "game:", "for ", "if " }) do
+    for _, kw in ipairs({ "function", "local ", "end", "then", "game:", "for ", "if ", "= {", "..", "pcall" }) do
         if s:find(kw, 1, true) then hits = hits + 1 end
     end
     return hits >= 3
@@ -25,98 +25,121 @@ local function save(name, data)
     return #data, looksReadable(data)
 end
 
-local function notify(title, text)
-    pcall(function()
-        game:GetService("StarterGui"):SetCore("SendNotification", { Title = title, Text = text, Duration = 12 })
-    end)
-    print("[CAP] " .. title .. " :: " .. text)
+local function notify(t, x)
+    pcall(function() game:GetService("StarterGui"):SetCore("SendNotification", { Title = t, Text = x, Duration = 12 }) end)
+    print("[CAP] " .. t .. " :: " .. x)
 end
 
 local function record(tag, data)
-    local file = "CAP_" .. tag .. ".txt"
+    if type(data) ~= "string" or #data < 20 then return end
+    local h = #data .. ":" .. data:sub(1, 48)
+    if seen[h] then return end
+    seen[h] = true
+    local file = "CAP_" .. tag .. "_" .. (#CAP + 1) .. ".txt"
     local n, readable = save(file, data)
-    CAP[#CAP + 1] = { tag = tag, size = n, readable = readable, file = file }
-    notify((readable and "⚠️ อ่านออก! " or "🔒 อ่านไม่ออก ") .. "[" .. tag .. "]", n .. " ตัวอักษร → " .. file)
+    CAP[#CAP + 1] = { readable = readable, size = n }
+    notify((readable and "⚠️ อ่านออก! " or "🔒 อ่านไม่ออก ") .. tag, n .. " ตัวอักษร → " .. file)
 end
 
--- (1) ดัก loadstring = โค้ดตัวจริงตอนกำลังจะรัน (หลังถอดรหัสแล้ว)
+-- (1) loadstring — ลด threshold เหลือ 40 (จับทั้ง loader เล็กและโค้ดใหญ่)
 do
     local old = loadstring
     local new = function(src, ...)
-        if type(src) == "string" and #src > 200 then record("loadstring", src) end
+        if type(src) == "string" and #src > 40 then record("loadstring", src) end
         return old(src, ...)
     end
     pcall(function() if hookfunction then hookfunction(loadstring, new) end end)
     if getgenv then getgenv().loadstring = new else loadstring = new end
 end
 
--- (2) ดัก HttpGet / HttpGetAsync (ผ่าน __namecall)
+-- (2) HttpGet / HttpGetAsync — แบบแน่นขึ้น (hookmetamethod + newcclosure)
 pcall(function()
-    local oldNC
-    oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+    local wrap = newcclosure or function(f) return f end
+    local old
+    old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
         local m = getnamecallmethod()
-        local res = oldNC(self, ...)
-        if (m == "HttpGet" or m == "HttpGetAsync") and type(res) == "string" then
-            record("httpget", res)
+        local res = old(self, ...)
+        if m == "HttpGet" or m == "HttpGetAsync" then
+            print("[CAP] HttpGet: " .. tostring((...)))
+            if type(res) == "string" then record("httpget", res) end
         end
         return res
-    end)
+    end))
 end)
 
--- (3) ดักฟังก์ชัน request ของ executor (request / http_request / syn.request)
+-- (3) request / http_request / syn.request
 do
-    local function wrap(nm)
+    local function w(nm)
         local g = (getgenv and getgenv()) or _G
         local f = g[nm]
         if type(f) == "function" then
-            g[nm] = function(opt)
-                local r = f(opt)
-                if type(r) == "table" and type(r.Body) == "string" then record("req_" .. nm, r.Body) end
-                return r
-            end
+            g[nm] = function(o) local r = f(o); if type(r) == "table" and type(r.Body) == "string" then record("req_" .. nm, r.Body) end return r end
         end
     end
-    pcall(wrap, "request")
-    pcall(wrap, "http_request")
+    pcall(w, "request"); pcall(w, "http_request")
     pcall(function()
         if syn and type(syn.request) == "function" then
             local f = syn.request
-            syn.request = function(opt)
-                local r = f(opt)
-                if type(r) == "table" and type(r.Body) == "string" then record("req_syn", r.Body) end
-                return r
-            end
+            syn.request = function(o) local r = f(o); if type(r) == "table" and type(r.Body) == "string" then record("req_syn", r.Body) end return r end
         end
     end)
 end
 
--- (4) สแกนหน่วยความจำด้วย getgc — วิธีที่คนดักเก่ง ๆ ใช้ดึงโค้ดที่ถอดรหัสแล้วออกจาก RAM
+-- (4)(5)(6) หลังรอให้สคริปต์เป้าหมายโหลด+ถอดรหัสเสร็จ
 task.spawn(function()
-    task.wait(10) -- รอให้สคริปต์เป้าหมายโหลด+ถอดรหัสเสร็จก่อน
-    if not getgc then notify("getgc ไม่มี", "ข้ามการสแกนหน่วยความจำ") else
-        local best, bestlen, found = nil, 0, 0
+    task.wait(10)
+
+    -- (4) สแกน RAM: หาสตริงโค้ดที่ถอดรหัสแล้ว  +  (5) ดึง constants จากฟังก์ชัน
+    if getgc then
+        local found = 0
         pcall(function()
             for _, v in ipairs(getgc(true)) do
-                if type(v) == "string" and #v > 1000 and looksReadable(v) then
-                    found = found + 1
-                    if #v > bestlen then best, bestlen = v, #v end
+                local tv = type(v)
+                if tv == "string" and #v > 500 and looksReadable(v) then
+                    record("ramstring", v); found = found + 1
+                elseif tv == "function" then
+                    pcall(function()
+                        local getc = getconstants or (debug and debug.getconstants)
+                        if getc then
+                            for _, c in ipairs(getc(v)) do
+                                if type(c) == "string" and #c > 500 and looksReadable(c) then record("ramconst", c); found = found + 1 end
+                            end
+                        end
+                    end)
                 end
             end
         end)
-        if best then
-            record("memoryscan_biggest", best)
-            notify("สแกน RAM เจอโค้ด", found .. " ชิ้น, ใหญ่สุด " .. bestlen .. " ตัวอักษร")
-        else
-            notify("สแกน RAM", "ไม่เจอสตริงโค้ดอ่านออก (ดีสำหรับคุณ)")
-        end
+        notify("สแกน RAM/constants", found .. " ชิ้นที่อ่านออก")
     end
 
-    -- สรุปผล
+    -- (6) decompile สคริปต์ที่โหลดอยู่ (CoreGui + PlayerGui) ถ้า executor รองรับ
+    if decompile then
+        local targets, dc = {}, 0
+        local function collect(root)
+            pcall(function()
+                for _, s in ipairs(root:GetDescendants()) do
+                    if s:IsA("LocalScript") or s:IsA("ModuleScript") then targets[#targets + 1] = s end
+                end
+            end)
+        end
+        pcall(function() collect(game:GetService("CoreGui")) end)
+        pcall(function() collect(game:GetService("Players").LocalPlayer.PlayerGui) end)
+        for i, s in ipairs(targets) do
+            if i > 30 then break end
+            pcall(function()
+                local ok, src = pcall(decompile, s)
+                if ok and type(src) == "string" and #src > 300 then record("decompile_" .. s.Name, src); dc = dc + 1 end
+            end)
+        end
+        if dc > 0 then notify("decompile", dc .. " สคริปต์แปลงกลับได้") end
+    end
+
+    -- สรุป
     task.wait(1)
-    local leak = false
-    for _, c in ipairs(CAP) do if c.readable then leak = true end end
-    notify(leak and "สรุป: โดนดักได้ ⚠️" or "สรุป: ปลอดภัย 🔒",
-        leak and "มีโค้ดอ่านออกถูกดักได้ — ดูไฟล์ CAP_*.txt" or "ทุกชิ้นที่ดักได้อ่านไม่ออก")
+    local leak, big = false, 0
+    for _, c in ipairs(CAP) do if c.readable then leak = true; if c.size > big then big = c.size end end end
+    notify(leak and "สรุป: โดนดักได้ ⚠️" or "สรุป: กันได้ 🔒",
+        leak and ("โค้ดอ่านออกถูกดัก ใหญ่สุด " .. big .. " ตัวอักษร — ดู CAP_*.txt") or "ทุกชิ้นที่ดักได้อ่านไม่ออก")
 end)
 
-notify("ตัวดักขั้นสูงพร้อม ✓", "โหลดสคริปต์ที่จะทดสอบได้เลย แล้วรอ ~12 วิ")
+notify("ตัวดักระดับสูงสุดพร้อม ✓", "โหลดสคริปต์ที่จะทดสอบ แล้วรอ ~12 วิ")
